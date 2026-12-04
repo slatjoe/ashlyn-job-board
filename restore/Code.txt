@@ -1,0 +1,881 @@
+/*************************************************************
+ * ASHLYN JOB TRACKER — Board backend (frozen data pipe)
+ * Replaces the ENTIRE Apps Script project. Install once, then never
+ * touch it again: every future feature is built on Jarvis's side and
+ * the board keeps calling this same URL.
+ *
+ * What this file does (and nothing more):
+ *  - Serves the board's JSON/JSONP feed of tracker rows
+ *  - Applies board button clicks (pursue, disqualify, deadline,
+ *    checklist, status, notes, connections, feedback, company keep/stop)
+ *  - Reads/writes ONLY the tracker's tabs. No scoring, no email,
+ *    no imports, no AI keys. All of that lives with Jarvis now.
+ *
+ * INSTALL (one time, ~2 minutes):
+ *  1. In the Apps Script editor, delete EVERYTHING (Ctrl+A, Delete).
+ *  2. Paste this entire file.
+ *  3. Deploy > Manage deployments > pencil icon > New version > Deploy.
+ *     The exec URL stays exactly the same — the board keeps working.
+ *************************************************************/
+
+var SHEET_ID = "1FdIx-h0dhpptp140-8zaRSJ8lnZpvVGGf5ccvOrQJk8";
+var BASE_RESUME_URL = "https://docs.google.com/document/d/13CghJLJwFdUWlGoiEEpBWUD9urkKrGjagXMTEPQGxU8/edit?pli=1&tab=t.0";
+
+/* Fixed Raw_Scrapes columns (0-based). Resolved by header name at
+ * runtime so the pipe survives column moves. */
+var FIXED_COLS = {
+  scrapeId: 'A', dateScraped: 'B', company: 'C', reqId: 'D', title: 'E',
+  location: 'F', url: 'G', reviewStatus: 'I', verdict: 'J',
+  fit: 'K', stretch: 'L', dna: 'M', gaps: 'N', rationale: 'O',
+  stage: 'Q', disqReason: 'R', deadline: 'S', checklist: 'T',
+  statusLog: 'U', notes: 'V', documents: 'W', tips: 'X'
+};
+/* NOTE: columns are resolved by HEADER NAME, not letter — the letters
+ * above are documentation only. */
+
+var PIPE_TASKS = {
+  resume:   'Tailor resume to posting',
+  cover:    'Write cover note',
+  submit:   'Submit application',
+  confirm:  'Save confirmation / req number',
+  followup: 'Follow up (7 days, no response)'
+};
+var PIPE_FORWARD = ['Applied', 'Interviewing', 'Offer'];
+var PIPE_TERMINAL = ['Rejected', 'Withdrawn'];
+var SNAP_METRICS = ['Scraped', 'To Review', 'Pursuing', 'Applied', 'Interviewing', 'Offer', 'Out'];
+
+/* ============================ router ============================ */
+
+function doGet(e) {
+  if (!e || !e.parameter || !e.parameter.action) {
+    return errHtml("Invalid Request", "Missing action parameter.");
+  }
+  var action = String(e.parameter.action);
+  try {
+    if (action === "feed")          return actFeed(e);
+    if (action === "pursue")        return actPursue(e);
+    if (action === "disqualify")    return actDisqualify(e);
+    if (action === "setDeadline")   return actSetDeadline(e);
+    if (action === "toggleTask")    return actToggleTask(e);
+    if (action === "addDoc")       return actAddDoc(e);
+    if (action === "delDoc")       return actDelDoc(e);
+    if (action === "setStatus")     return actSetStatus(e);
+    if (action === "note")          return actNote(e);
+    if (action === "keepCompany")   return actCompany(e, true);
+    if (action === "stopCompany")   return actCompany(e, false);
+    if (action === "resumeTips")    return actResumeTips(e);
+    if (action === "baseResume")    return actBaseResume(e);
+    if (action === "connections")   return actConnections(e);
+    if (action === "logConnection") return actLogConnection(e);
+    if (action === "bannerVelocity")return actBannerVelocity(e);
+    if (action === "logFeedback")   return actLogFeedback(e);
+    if (action === "projects")      return actProjects(e);
+    if (action === "projectStep")   return actProjectStep(e);
+    if (action === "projectInvite") return actProjectInvite(e);
+    return errHtml("Unknown action", "No handler for '" + action + "'.");
+  } catch (err) {
+    return errHtml("System Error", err.toString());
+  }
+}
+
+/* ============================ responses ============================ */
+
+function jout(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function okHtml(message, color, detail) {
+  return HtmlService.createHtmlOutput(
+    "<div style='font-family:sans-serif;max-width:560px;margin:40px auto;text-align:center'>" +
+    "<h2 style='color:" + color + "'>" + message + "</h2>" +
+    "<p>" + (detail || "") + "</p>" +
+    "<p style='color:#888;font-size:13px'>You can close this tab and refresh the board.</p></div>");
+}
+
+function errHtml(title, msg) {
+  return HtmlService.createHtmlOutput(
+    "<div style='font-family:sans-serif;max-width:560px;margin:40px auto;text-align:center'>" +
+    "<h2 style='color:#dc3545'>&#10060; " + title + "</h2><p>" + msg + "</p></div>");
+}
+
+/* ============================ sheet helpers ============================ */
+
+function today() {
+  return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+}
+
+function plusDays(n) {
+  var d = new Date(); d.setDate(d.getDate() + n);
+  return Utilities.formatDate(d, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+}
+
+function sh(name) {
+  var s = SpreadsheetApp.openById(SHEET_ID).getSheetByName(name);
+  if (!s) throw new Error("Tab '" + name + "' not found.");
+  return s;
+}
+
+/** 0-based column index for a header name (case-insensitive); -1 if absent. */
+function colIdx(sheet, header) {
+  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  var want = String(header).toLowerCase();
+  for (var i = 0; i < headers.length; i++) {
+    if (String(headers[i]).toLowerCase() === want) return i;
+  }
+  return -1;
+}
+
+function getC(sheet, row, c) { return sheet.getRange(row, c + 1).getValue(); }
+function setC(sheet, row, c, v) { sheet.getRange(row, c + 1).setValue(v); }
+
+/**
+ * Row number (1-based) for ?id=<scrapeId> (col A) or ?reqId=<reqId> (col D).
+ * Trims and compares as strings. Returns 0 when nothing matches.
+ */
+function findJobRow(sheet, e) {
+  var p = e.parameter || {};
+  var id = (p.id != null ? String(p.id) : "").trim();
+  var reqId = (p.reqId != null ? String(p.reqId) : "").trim();
+  if (!id && !reqId) return 0;
+  var last = sheet.getLastRow();
+  if (last < 2) return 0;
+  var colA = sheet.getRange(2, 1, last - 1, 1).getValues();
+  var colD = sheet.getRange(2, 4, last - 1, 1).getValues();
+  for (var i = 0; i < colA.length; i++) {
+    if (id && String(colA[i][0]).trim() === id) return i + 2;
+    if (reqId && String(colD[i][0]).trim() === reqId) return i + 2;
+  }
+  return 0;
+}
+
+/** Appends "yyyy-MM-dd — event" to the Status Log cell. */
+function addLog(sheet, row, lc, event) {
+  var cur = getC(sheet, row, lc.statusLog) || "";
+  var line = today() + " \u2014 " + event;
+  setC(sheet, row, lc.statusLog, cur ? cur + "\n" + line : line);
+}
+
+function checklistGet(sheet, row, lc) {
+  try { return JSON.parse(getC(sheet, row, lc.checklist) || "{}") || {}; }
+  catch (err) { return {}; }
+}
+
+function feedbackSheet() {
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var s = ss.getSheetByName("Scoring_Feedback");
+  if (!s) {
+    s = ss.insertSheet("Scoring_Feedback");
+    s.getRange(1, 1, 1, 5).setValues([["Date", "Job Req ID", "Company", "Role Title", "Reason"]]);
+    s.setFrozenRows(1);
+  }
+  return s;
+}
+
+/** Resolve the Raw_Scrapes columns we need, by header name. */
+function jobCols(sheet) {
+  var map = {
+    scrapeId: "Scrape ID", company: "Company", reqId: "Job Req ID", title: "Role Title",
+    verdict: "Phase 1 Verdict", stage: "Pipeline Stage", disqReason: "Disqualify Reason",
+    deadline: "Apply Deadline", checklist: "Checklist", statusLog: "Status Log",
+    notes: "Follow-up Notes", documents: "Documents", tips: "Resume Tips"
+  };
+  var out = {};
+  for (var k in map) {
+    var idx = colIdx(sheet, map[k]);
+    if (idx === -1) throw new Error("Column '" + map[k] + "' not found in Raw_Scrapes.");
+    out[k] = idx;
+  }
+  return out;
+}
+
+/** Liberal parameter getter: first non-empty of several aliases. */
+function param(e, names) {
+  var p = e.parameter || {};
+  for (var i = 0; i < names.length; i++) {
+    var v = p[names[i]];
+    if (v != null && String(v).trim() !== "") return String(v).trim();
+  }
+  return "";
+}
+
+/* ============================ job actions ============================ */
+
+/** ?action=feed[&stage=Pursuing][&callback=fn] — JSON (or JSONP) for the board. */
+function actFeed(e) {
+  var p = e.parameter || {};
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var ci = {
+    dateScraped: colIdx(sheet, "Date Scraped"), location: colIdx(sheet, "Location"),
+    url: colIdx(sheet, "JD Link"), reviewStatus: colIdx(sheet, "Review Status"),
+    fit: colIdx(sheet, "Job Fit"), stretch: colIdx(sheet, "Stretch"),
+    dna: colIdx(sheet, "DNA"), gaps: colIdx(sheet, "Gaps"), rationale: colIdx(sheet, "AI Rationale")
+  };
+  var rows = [];
+  var last = sheet.getLastRow();
+  if (last >= 2) {
+    var vals = sheet.getRange(2, 1, last - 1, sheet.getLastColumn()).getValues();
+    var stageFilter = (p.stage || "").toString().trim();
+    for (var i = 0; i < vals.length; i++) {
+      var r = vals[i];
+      var stage = String(r[lc.stage] || "");
+      if (!stage) {
+        var verdict = String(r[lc.verdict] || "");
+        var status = ci.reviewStatus === -1 ? "" : String(r[ci.reviewStatus] || "");
+        if (/pursue/i.test(verdict)) stage = "Pursuing";
+        else if (/disqualif/i.test(verdict)) stage = "Out";
+        else if (/removed/i.test(status)) stage = "Out";
+        else stage = "To Review";
+      }
+      if (stageFilter && stage !== stageFilter) continue;
+      var cl = {};
+      try { cl = JSON.parse(String(r[lc.checklist] || "{}")) || {}; } catch (err) { cl = {}; }
+      var fit = ci.fit === -1 ? null : r[ci.fit];
+      var stretch = ci.stretch === -1 ? null : r[ci.stretch];
+      var dna = ci.dna === -1 ? null : r[ci.dna];
+      rows.push({
+        scrapeId: String(r[lc.scrapeId] || ""),
+        dateScraped: ci.dateScraped === -1 ? "" : String(r[ci.dateScraped] || ""),
+        company: String(r[lc.company] || ""),
+        reqId: String(r[lc.reqId] || ""),
+        title: String(r[lc.title] || ""),
+        location: ci.location === -1 ? "" : String(r[ci.location] || ""),
+        url: ci.url === -1 ? "" : String(r[ci.url] || ""),
+        reviewStatus: ci.reviewStatus === -1 ? "" : String(r[ci.reviewStatus] || ""),
+        verdict: String(r[lc.verdict] || ""),
+        fit: fit === "" || fit == null ? null : Number(fit),
+        stretch: stretch === "" || stretch == null ? null : Number(stretch),
+        dna: dna === "" || dna == null ? null : Number(dna),
+        gaps: ci.gaps === -1 ? "" : String(r[ci.gaps] || ""),
+        rationale: ci.rationale === -1 ? "" : String(r[ci.rationale] || ""),
+        stage: stage,
+        disqualifyReason: String(r[lc.disqReason] || ""),
+        applyDeadline: String(r[lc.deadline] || ""),
+        checklist: cl,
+        statusLog: String(r[lc.statusLog] || ""),
+        followupNotes: String(r[lc.notes] || ""),
+        documents: String(r[lc.documents] || "")
+      });
+    }
+  }
+  var payload = { generated: today(), count: rows.length, jobs: rows };
+  var cb = (p.callback || "").toString().trim();
+  if (cb && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(cb)) {
+    return ContentService.createTextOutput(cb + "(" + JSON.stringify(payload) + ");")
+      .setMimeType(ContentService.MimeType.JAVASCRIPT);
+  }
+  return jout(payload);
+}
+
+/** ?action=pursue&id=<scrapeId> | &reqId=<reqId> */
+function actPursue(e) {
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return errHtml("Not found", "Job not found. It may have been deleted.");
+  setC(sheet, row, lc.verdict, "\uD83D\uDFE2 Manual Override: Pursue");
+  setC(sheet, row, lc.stage, "Pursuing");
+  var deadline = getC(sheet, row, lc.deadline);
+  if (!deadline) { deadline = plusDays(7); setC(sheet, row, lc.deadline, deadline); }
+  addLog(sheet, row, lc, "Moved to Pursuing");
+  return okHtml("Job marked for PURSUIT!", "#28a745",
+    "<b>" + getC(sheet, row, lc.company) + "</b> \u2014 " + getC(sheet, row, lc.title) +
+    "<br>Apply by <b>" + deadline + "</b>.");
+}
+
+/** ?action=disqualify&id=<scrapeId> | &reqId=<reqId> [&reason=...] */
+function actDisqualify(e) {
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return errHtml("Not found", "Job not found. It may have been deleted.");
+  var reason = param(e, ["reason"]);
+  setC(sheet, row, lc.verdict, "\uD83D\uDD34 Manual Override: Disqualified");
+  setC(sheet, row, lc.stage, "Out");
+  if (reason) setC(sheet, row, lc.disqReason, reason);
+  addLog(sheet, row, lc, "Disqualified" + (reason ? ": " + reason : ""));
+  feedbackSheet().appendRow([today(), getC(sheet, row, lc.reqId),
+    getC(sheet, row, lc.company), getC(sheet, row, lc.title),
+    reason || "(no reason given)"]);
+  return okHtml("Job DISQUALIFIED.", "#dc3545",
+    "Removed from the active pipeline" +
+    (reason ? " \u2014 reason recorded: <i>" + reason + "</i>." : "."));
+}
+
+/** ?action=setDeadline&id=..&date=2026-10-01 */
+function actSetDeadline(e) {
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return errHtml("Not found", "Job not found. It may have been deleted.");
+  var date = param(e, ["date"]);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return errHtml("Bad date", "Use YYYY-MM-DD.");
+  setC(sheet, row, lc.deadline, date);
+  addLog(sheet, row, lc, "Apply deadline set to " + date);
+  return okHtml("Deadline updated.", "#28a745", "Apply by <b>" + date + "</b>.");
+}
+
+
+/** ?action=setStatus&id=..&status=Applied|Interviewing|Offer|Rejected|Withdrawn */
+function actSetStatus(e) {
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return errHtml("Not found", "Job not found. It may have been deleted.");
+  var status = param(e, ["status"]);
+  if (PIPE_FORWARD.indexOf(status) === -1 && PIPE_TERMINAL.indexOf(status) === -1) {
+    return errHtml("Unknown status", "Use Applied, Interviewing, Offer, Rejected, or Withdrawn.");
+  }
+  if (PIPE_TERMINAL.indexOf(status) !== -1) {
+    setC(sheet, row, lc.stage, "Out");
+    setC(sheet, row, lc.disqReason, "Application outcome: " + status);
+    addLog(sheet, row, lc, "Application " + status.toLowerCase());
+  } else {
+    setC(sheet, row, lc.stage, status);
+    addLog(sheet, row, lc, "Status \u2192 " + status);
+  }
+  return okHtml("Status updated.", "#28a745", "Now: <b>" + status + "</b>.");
+}
+
+/** ?action=note&id=..&text=... — appends a timestamped follow-up note. */
+function actNote(e) {
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return errHtml("Not found", "Job not found. It may have been deleted.");
+  var text = param(e, ["text", "note", "message"]);
+  if (!text) return jout({ ok: false, error: "Empty note. Nothing was recorded." });
+  var cur = getC(sheet, row, lc.notes) || "";
+  var line = today() + ": " + text;
+  setC(sheet, row, lc.notes, cur ? cur + "\n" + line : line);
+  return jout({ ok: true, message: "Note saved." });
+}
+
+/* ============================ company actions ============================ */
+
+/** ?action=keepCompany&company=Acme | ?action=stopCompany&company=Acme */
+function actCompany(e, keep) {
+  var name = param(e, ["company", "name"]);
+  if (!name) return errHtml("Missing company", "Missing company name.");
+  var sheet = sh("Companies");
+  var data = sheet.getDataRange().getValues();
+  var target = -1;
+  for (var j = 1; j < data.length; j++) {
+    if (String(data[j][0]).trim().toLowerCase() === name.toLowerCase()) { target = j + 1; break; }
+  }
+  if (target === -1) {
+    if (!keep) return errHtml("Not found", "Company <b>" + name + "</b> not found in the Companies tab.");
+    var row = []; // new company (e.g. tracked from a wildcard): create the row
+    for (var k = 0; k < 17; k++) row.push("");
+    row[0] = name;
+    row[11] = today();
+    row[15] = "Keep Harvesting";
+    sheet.appendRow(row);
+    return okHtml("Now tracking " + name + "!", "#28a745",
+      "<b>" + name + "</b> was added to the Companies tab as <b>Keep Harvesting</b>. New roles from this company will keep appearing.");
+  }
+  var ci = colIdx(sheet, "Action Status");
+  if (ci === -1) return errHtml("Not found", "Companies tab has no 'Action Status' column.");
+  if (keep) {
+    sheet.getRange(target, ci + 1).setValue("Keep Harvesting");
+    return okHtml("Keep harvesting " + name + "!", "#28a745",
+      "Action Status set to <b>Keep Harvesting</b>. New roles from this company will keep appearing.");
+  }
+  sheet.getRange(target, ci + 1).setValue("Stop Tracking");
+  return okHtml("Stopped tracking " + name + ".", "#6c757d",
+    "Action Status set to <b>Stop Tracking</b>. This company will be skipped in future sweeps.");
+}
+
+/* ============================ board services ============================ */
+
+/** ?action=resumeTips&reqId=1213626 — saved tailoring tips for one role. */
+function actResumeTips(e) {
+  var reqId = param(e, ["reqId", "reqid", "id"]);
+  if (!reqId) return jout({ ok: false, error: "Missing reqId." });
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return jout({ ok: false, error: "No tips saved for req " + reqId + " yet." });
+  var tips = [];
+  try { tips = JSON.parse(getC(sheet, row, lc.tips) || "[]") || []; } catch (err) { tips = []; }
+  if (!tips.length) return jout({ ok: false, error: "No tips saved for this role yet." });
+  return jout({ ok: true, reqId: reqId,
+    company: String(getC(sheet, row, lc.company) || ""),
+    title: String(getC(sheet, row, lc.title) || ""), tips: tips });
+}
+
+/** ?action=baseResume — sends the browser to the base resume doc. */
+function actBaseResume(e) {
+  return HtmlService.createHtmlOutput(
+    "<html><head><meta http-equiv='refresh' content='0;url=" + BASE_RESUME_URL + "'></head>" +
+    "<body style='font-family:sans-serif;text-align:center;margin-top:60px'>" +
+    "<p>Opening base resume&hellip; <a href='" + BASE_RESUME_URL + "'>click here if not redirected</a>.</p>" +
+    "</body></html>");
+}
+
+/** ?action=connections&reqId=1213626 — logged connections for one role. */
+function actConnections(e) {
+  var reqId = param(e, ["reqId", "reqid", "id"]);
+  var sheet = sh("Connections");
+  var last = sheet.getLastRow();
+  var list = [];
+  if (last >= 2) {
+    var vals = sheet.getRange(2, 1, last - 1, sheet.getLastColumn()).getValues();
+    for (var i = 0; i < vals.length; i++) {
+      var r = vals[i];
+      var rid = String(r[5] || "").trim(); // Related Req ID
+      if (reqId && rid !== reqId) continue;
+      list.push({
+        date: String(r[0] || ""), name: String(r[1] || ""), company: String(r[2] || ""),
+        title: String(r[3] || ""), linkedin: String(r[4] || ""), linkedinUrl: String(r[4] || ""),
+        reqId: rid, reqid: rid, roleTitle: String(r[6] || ""),
+        channel: String(r[7] || ""), status: String(r[8] || ""), notes: String(r[9] || ""),
+        scope: String(r[10] || "Company")
+      });
+    }
+  }
+  return jout({ ok: true, count: list.length, connections: list });
+}
+
+/**
+ * ?action=logConnection&reqId=..&name=..&title=..&linkedin=..&channel=..&status=..&notes=..&scope=Company|Targeted
+ * Appends one row to Connections. Company + role title are looked up from the reqId.
+ * scope=Company (default): counts toward every job at the company. scope=Targeted: tied to that specific req.
+ */
+function actLogConnection(e) {
+  var reqId = param(e, ["reqId", "reqid", "id"]);
+  var name = param(e, ["name", "contactName", "fullName"]);
+  if (!name) return jout({ ok: false, error: "Name is required." });
+  var title = param(e, ["title", "jobTitle"]);
+  var linkedin = param(e, ["linkedin", "linkedinUrl", "linkedIn", "url"]);
+  var channel = param(e, ["channel"]);
+  var status = param(e, ["status"]);
+  var notes = param(e, ["notes", "note", "text"]);
+  var scope = param(e, ["scope"]);
+  scope = (String(scope).toLowerCase() === "targeted") ? "Targeted" : "Company";
+  var company = "", roleTitle = "";
+  if (reqId) {
+    try {
+      var js = sh("Raw_Scrapes");
+      var lc = jobCols(js);
+      var row = findJobRow(js, e);
+      if (row) {
+        company = String(getC(js, row, lc.company) || "");
+        roleTitle = String(getC(js, row, lc.title) || "");
+      }
+    } catch (err) { /* lookup is best-effort */ }
+  }
+  sh("Connections").appendRow([today(), name, company, title, linkedin,
+    reqId, roleTitle, channel, status, notes, scope]);
+  return jout({ ok: true, name: name, company: company, scope: scope });
+}
+
+/**
+ * ?action=bannerVelocity — latest funnel snapshot vs 7 days earlier.
+ * { ok, current:{...}, prior:{...}|null, priorDate|null, deltas:{...}|null }
+ */
+function actBannerVelocity(e) {
+  var sheet = sh("Snapshots");
+  var last = sheet.getLastRow();
+  if (last < 2) return jout({ ok: false, error: "No snapshots yet." });
+  var vals = sheet.getRange(2, 1, last - 1, sheet.getLastColumn()).getValues();
+  function ymd(v) {
+    if (Object.prototype.toString.call(v) === "[object Date]") {
+      return Utilities.formatDate(v, Session.getScriptTimeZone(), "yyyy-MM-dd");
+    }
+    return String(v).substring(0, 10);
+  }
+  function snap(r) {
+    var o = { Date: r[0] };
+    for (var i = 0; i < SNAP_METRICS.length; i++) o[SNAP_METRICS[i]] = Number(r[i + 1]) || 0;
+    return o;
+  }
+  var cur = snap(vals[vals.length - 1]);
+  var curYmd = ymd(vals[vals.length - 1][0]);
+  var target = new Date(vals[vals.length - 1][0].getTime ? vals[vals.length - 1][0].getTime() : Date.parse(curYmd));
+  target.setDate(target.getDate() - 7);
+  var targetYmd = Utilities.formatDate(target, Session.getScriptTimeZone(), "yyyy-MM-dd");
+  var prior = null, priorDate = null, deltas = null;
+  for (var i = 0; i < vals.length - 1; i++) {
+    if (ymd(vals[i][0]) === targetYmd) {
+      var ps = snap(vals[i]);
+      prior = ps; priorDate = targetYmd; deltas = {};
+      for (var m = 0; m < SNAP_METRICS.length; m++) {
+        deltas[SNAP_METRICS[m]] = cur[SNAP_METRICS[m]] - ps[SNAP_METRICS[m]];
+      }
+      break;
+    }
+  }
+  return jout({ ok: true, current: cur, prior: prior, priorDate: priorDate, deltas: deltas });
+}
+
+/**
+ * ?action=logFeedback&reqId=..&text=.. — wildcard bust reason → Scoring_Feedback.
+ * Columns: Date | Job Req ID | Company | Role Title | Reason
+ */
+function actLogFeedback(e) {
+  var reqId = param(e, ["reqId", "reqid", "id"]);
+  var text = param(e, ["text", "feedback", "reason"]);
+  if (!text) return jout({ ok: false, error: "Feedback text is required." });
+  var company = "", title = "";
+  if (reqId) {
+    try {
+      var js = sh("Raw_Scrapes");
+      var lc = jobCols(js);
+      var row = findJobRow(js, e);
+      if (row) {
+        company = String(getC(js, row, lc.company) || "");
+        title = String(getC(js, row, lc.title) || "");
+      }
+    } catch (err) { /* lookup is best-effort */ }
+  }
+  var fs = feedbackSheet();
+  var t = today();
+  var vals = fs.getDataRange().getValues(); // dedup: ignore double-fired feedback
+  for (var i = vals.length - 1; i >= 1 && i >= vals.length - 25; i--) {
+    var d0 = vals[i][0];
+    var d0s = (Object.prototype.toString.call(d0) === '[object Date]')
+      ? Utilities.formatDate(d0, Session.getScriptTimeZone(), 'yyyy-MM-dd')
+      : String(d0);
+    if (d0s === t && String(vals[i][1]) === String(reqId) && String(vals[i][4]) === String(text)) {
+      return jout({ ok: true, reqId: reqId, deduped: true });
+    }
+  }
+  fs.appendRow([t, reqId, company, title, text]);
+  return jout({ ok: true, reqId: reqId });
+}
+
+/* ============================================================
+ * ASHLYN JOB TRACKER — Documents actions + tailored-resume gate
+ * Add-on block for the board backend. Dated 2026-09-26.
+ *
+ * PASTE/DEPLOY NOTE: Append this ENTIRE block at the very END of
+ * the Apps Script project (below actLogFeedback, after the last
+ * existing line). Then merge the two lines marked ROUTER into the
+ * doGet action chain (put them next to the toggleTask line). Then
+ * DELETE the old actToggleTask function — the block that starts
+ * with the comment "?action=toggleTask&id=..&task=submit" and ends
+ * with its closing brace — because this block carries its gated
+ * replacement under the same name (Apps Script does not allow two
+ * functions with one name). Finally: Deploy > Manage deployments >
+ * pencil icon > New version > Deploy. The exec URL stays exactly
+ * the same; the board keeps working. Until this deploys, the board's
+ * addDoc/delDoc calls will fail and the resume gate will not
+ * enforce — the frontend gate must wait for this deploy.
+ *
+ * Conventions: every entry follows the shim's style — sh(),
+ * jobCols() (header-name-resolved, never letter arithmetic),
+ * findJobRow(), addLog(), param(), jout()/okHtml()/errHtml().
+ * Documents live in the "Documents" header column as a JSON array
+ * of {label, url, date}, which is what the board's frontend already
+ * parses (it reads label/name, url/link, date/savedDate/saved_at).
+ * ============================================================ */
+
+/* ---- ROUTER (merge these two lines into doGet's action chain) ---- */
+//  if (action === "addDoc")       return actAddDoc(e);      // ROUTER
+//  if (action === "delDoc")       return actDelDoc(e);      // ROUTER
+
+/* ============================ documents helpers ============================ */
+
+/**
+ * Parse the Documents cell into an array of {label, url, date}.
+ * Returns [] when the cell is empty or not valid JSON.
+ */
+function docsGet(sheet, row, lc) {
+  try {
+    var d = JSON.parse(getC(sheet, row, lc.documents) || "[]");
+    return Array.isArray(d) ? d : [];
+  } catch (err) { return []; }
+}
+
+function docsPut(sheet, row, lc, docs) {
+  setC(sheet, row, lc.documents, JSON.stringify(docs));
+}
+
+/**
+ * True when the row's Documents list has an entry whose label
+ * mentions "resume" (case-insensitive), e.g. "Tailored resume".
+ */
+function hasTailoredResume(sheet, row, lc) {
+  var docs = docsGet(sheet, row, lc);
+  for (var i = 0; i < docs.length; i++) {
+    if (/resume/i.test(String((docs[i] || {}).label || ""))) return true;
+  }
+  return false;
+}
+
+/* ============================ documents actions ============================ */
+
+/**
+ * ?action=addDoc&id=<scrapeId> | &reqId=<reqId> &label=Tailored resume &url=https://docs.google.com/...
+ * Validates the URL (https only, matching the board's form rule),
+ * appends {label, url, date} to the Documents JSON, logs to Status Log.
+ * Re-saving the same URL updates its label/date instead of duplicating.
+ */
+function actAddDoc(e) {
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return jout({ ok: false, error: "Job not found. It may have been deleted." });
+  var label = param(e, ["label"]);
+  if (!label) return jout({ ok: false, error: "A label is required (e.g. Tailored resume)." });
+  var url = param(e, ["url", "link"]);
+  if (!/^https:\/\//i.test(url)) {
+    return jout({ ok: false, error: "Use a full link that starts with https://." });
+  }
+  var docs = docsGet(sheet, row, lc);
+  var replaced = false;
+  for (var i = 0; i < docs.length; i++) {
+    if (String(docs[i].url || "").trim().toLowerCase() === url.toLowerCase()) {
+      docs[i] = { label: label, url: String(docs[i].url || ""), date: today() };
+      replaced = true;
+      break;
+    }
+  }
+  if (!replaced) docs.push({ label: label, url: url, date: today() });
+  docsPut(sheet, row, lc, docs);
+  addLog(sheet, row, lc, "Document saved: " + label);
+  return jout({ ok: true, message: "Document saved.", label: label, url: url });
+}
+
+/**
+ * ?action=delDoc&id=<scrapeId> | &reqId=<reqId> &index=0 — or &url=<document url>
+ * Removes the matching Documents entry, logs to Status Log.
+ * The board's UI sends reqId+index; url matching is supported for
+ * direct calls.
+ */
+function actDelDoc(e) {
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return jout({ ok: false, error: "Job not found. It may have been deleted." });
+  var docs = docsGet(sheet, row, lc);
+  var idx = param(e, ["index", "i"]);
+  var url = param(e, ["url", "link"]);
+  var at = -1;
+  if (/^\d+$/.test(idx)) {
+    at = Number(idx);
+  } else if (url) {
+    for (var i = 0; i < docs.length; i++) {
+      if (String(docs[i].url || "").trim().toLowerCase() === url.toLowerCase()) { at = i; break; }
+    }
+  }
+  if (at < 0 || at >= docs.length) {
+    return jout({ ok: false, error: "Document not found." });
+  }
+  var removed = docs.splice(at, 1)[0];
+  docsPut(sheet, row, lc, docs);
+  addLog(sheet, row, lc, "Document removed: " + String((removed && removed.label) || "document"));
+  return jout({ ok: true, message: "Document removed." });
+}
+
+/* ============================ gated checklist toggle ============================ */
+
+/**
+ * Gated replacement for actToggleTask.
+ * DELETE the old actToggleTask before deploying this block.
+ *
+ * ?action=toggleTask&id=..&task=resume — tasks: resume, cover, submit, confirm, followup
+ * SERVER-SIDE RULE: the "resume" task can only flip to done when the
+ * row's Documents list has an entry whose label mentions "resume"
+ * (case-insensitive). Direct URL calls are rejected with a clear
+ * error page. Undo (flipping back to open) and the other four tasks
+ * are untouched.
+ */
+function actToggleTask(e) {
+  var sheet = sh("Raw_Scrapes");
+  var lc = jobCols(sheet);
+  var row = findJobRow(sheet, e);
+  if (!row) return errHtml("Not found", "Job not found. It may have been deleted.");
+  var task = param(e, ["task"]);
+  if (!PIPE_TASKS[task]) return errHtml("Unknown item", "Unknown checklist item.");
+  var cl = checklistGet(sheet, row, lc);
+  if (task === "resume" && !cl[task] && !hasTailoredResume(sheet, row, lc)) {
+    return errHtml("Tailored resume required",
+      "Save a <b>Tailored resume</b> link in the Documents section for this job before marking &ldquo;Tailor resume&rdquo; done. " +
+      "The checklist stays open. Undo and the other checklist items are unaffected.");
+  }
+  cl[task] = !cl[task];
+  setC(sheet, row, lc.checklist, JSON.stringify(cl));
+  if (cl[task]) addLog(sheet, row, lc, "Done: " + PIPE_TASKS[task]);
+  return okHtml(cl[task] ? "Checked off." : "Reopened.", "#28a745", PIPE_TASKS[task]);
+}
+
+/* =====================================================================
+   PROJECTS TAB BACKEND — additions for the board's Projects tab
+   Built 2026-10-21. Reads the tracker's Projects tab (plan steps) and
+   Project_State tab (invitation + git stats, maintained daily by the
+   invitation keeper on Joe's side). No existing code is changed.
+
+   DEPLOY (Joe):
+   1. Paste the three routing lines below into doGet(), right after the
+      logFeedback line, inside the same try block.
+   2. Paste everything under "FUNCTIONS" at the end of the script file.
+   3. Deploy > Manage deployments > edit the board deployment >
+      Version: New version > Deploy. (Same URL, board picks it up.)
+
+   ROUTING LINES (paste into doGet):
+    if (action === "projects")      return actProjects(e);
+    if (action === "projectStep")   return actProjectStep(e);
+    if (action === "projectInvite") return actProjectInvite(e);
+   ===================================================================== */
+
+/* ============================ FUNCTIONS ============================ */
+
+/** Format a sheet value that may be a Date or a string as yyyy-MM-dd. */
+function fmtDateVal(v) {
+  if (v == null || v === "") return "";
+  if (Object.prototype.toString.call(v) === "[object Date]") {
+    return Utilities.formatDate(v, Session.getScriptTimeZone(), "yyyy-MM-dd");
+  }
+  return String(v);
+}
+
+function projectCols(sheet) {
+  var map = {
+    project: "Project", repo: "Repo", step: "Step", text: "Plan step",
+    status: "Status", evidence: "Git evidence (commit link)",
+    dateDone: "Date done"
+  };
+  var out = {};
+  for (var k in map) {
+    var idx = colIdx(sheet, map[k]);
+    if (idx === -1) throw new Error("Column '" + map[k] + "' not found in Projects.");
+    out[k] = idx;
+  }
+  return out;
+}
+
+function projectStateCols(sheet) {
+  var map = {
+    project: "Project", invitation: "Invitation", inviteSent: "InviteSent",
+    inviteRequested: "InviteRequested", herCommits: "HerCommits",
+    lastCommit: "LastCommit", herLastCommit: "HerLastCommit"
+  };
+  var out = {};
+  for (var k in map) {
+    var idx = colIdx(sheet, map[k]);
+    if (idx === -1) throw new Error("Column '" + map[k] + "' not found in Project_State.");
+    out[k] = idx;
+  }
+  return out;
+}
+
+function findProjectStepRow(sheet, pc, slug, stepNum) {
+  var last = sheet.getLastRow();
+  if (last < 2) return 0;
+  var vals = sheet.getRange(2, 1, last - 1, sheet.getLastColumn()).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    if (String(vals[i][pc.project]).trim() === slug &&
+        Number(vals[i][pc.step]) === stepNum) return i + 2;
+  }
+  return 0;
+}
+
+function findProjectStateRow(sheet, sc, slug) {
+  var last = sheet.getLastRow();
+  if (last < 2) return 0;
+  var vals = sheet.getRange(2, 1, last - 1, sheet.getLastColumn()).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    if (String(vals[i][sc.project]).trim() === slug) return i + 2;
+  }
+  return 0;
+}
+
+/** ?action=projects[&callback=fn] — plan steps + invitation/git state per project. */
+function actProjects(e) {
+  var ps = sh("Projects");
+  var pc = projectCols(ps);
+  var order = [];
+  var bySlug = {};
+  var last = ps.getLastRow();
+  if (last >= 2) {
+    var vals = ps.getRange(2, 1, last - 1, ps.getLastColumn()).getValues();
+    for (var i = 0; i < vals.length; i++) {
+      var slug = String(vals[i][pc.project] || "").trim();
+      if (!slug) continue;
+      if (!bySlug[slug]) {
+        bySlug[slug] = { slug: slug, repo: String(vals[i][pc.repo] || ""), steps: [] };
+        order.push(slug);
+      }
+      bySlug[slug].steps.push({
+        n: Number(vals[i][pc.step]) || 0,
+        text: String(vals[i][pc.text] || ""),
+        status: String(vals[i][pc.status] || ""),
+        evidence: String(vals[i][pc.evidence] || ""),
+        dateDone: fmtDateVal(vals[i][pc.dateDone])
+      });
+    }
+  }
+  var st = sh("Project_State");
+  var sc = projectStateCols(st);
+  var slast = st.getLastRow();
+  if (slast >= 2) {
+    var svals = st.getRange(2, 1, slast - 1, st.getLastColumn()).getValues();
+    for (var j = 0; j < svals.length; j++) {
+      var s2 = String(svals[j][sc.project] || "").trim();
+      if (!bySlug[s2]) continue;
+      bySlug[s2].invitation = String(svals[j][sc.invitation] || "");
+      bySlug[s2].inviteSent = fmtDateVal(svals[j][sc.inviteSent]);
+      bySlug[s2].inviteRequested = fmtDateVal(svals[j][sc.inviteRequested]);
+      bySlug[s2].herCommits = Number(svals[j][sc.herCommits]) || 0;
+      bySlug[s2].lastCommit = fmtDateVal(svals[j][sc.lastCommit]);
+      bySlug[s2].herLastCommit = fmtDateVal(svals[j][sc.herLastCommit]);
+    }
+  }
+  var projects = [];
+  for (var k = 0; k < order.length; k++) {
+    var pr = bySlug[order[k]];
+    var done = 0;
+    for (var m = 0; m < pr.steps.length; m++) {
+      if (String(pr.steps[m].status).toLowerCase() === "done") done++;
+    }
+    pr.stepsTotal = pr.steps.length;
+    pr.stepsDone = done;
+    projects.push(pr);
+  }
+  return jout({ generated: today(), projects: projects }, e);
+}
+
+/** ?action=projectStep&project=<slug>&step=<n>&done=1&evidence=<commit url>
+ *  Checking a step off REQUIRES a commit link (evidence). done=0 un-checks. */
+function actProjectStep(e) {
+  var slug = param(e, ["project", "slug"]);
+  var stepNum = Number(param(e, ["step", "n"]));
+  var done = param(e, ["done"]) === "1";
+  if (!slug || !stepNum) return jout({ ok: false, error: "Missing project or step." }, e);
+  var sheet = sh("Projects");
+  var pc = projectCols(sheet);
+  var row = findProjectStepRow(sheet, pc, slug, stepNum);
+  if (!row) return jout({ ok: false, error: "Step not found." }, e);
+  if (done) {
+    var ev = param(e, ["evidence", "link", "url"]);
+    if (!ev) return jout({ ok: false, error: "A commit link is required to check a step off." }, e);
+    setC(sheet, row, pc.status, "Done");
+    setC(sheet, row, pc.evidence, ev);
+    setC(sheet, row, pc.dateDone, today());
+    return jout({ ok: true, message: "Step " + stepNum + " marked done." });
+  }
+  setC(sheet, row, pc.status, "Not started");
+  setC(sheet, row, pc.evidence, "");
+  setC(sheet, row, pc.dateDone, "");
+  return jout({ ok: true, message: "Step " + stepNum + " re-opened." });
+}
+
+/** ?action=projectInvite&project=<slug> — stamps InviteRequested=today in
+ *  Project_State. The invitation keeper on Joe's side sees the stamp and
+ *  issues a fresh GitHub invitation, then clears the stamp. */
+function actProjectInvite(e) {
+  var slug = param(e, ["project", "slug"]);
+  if (!slug) return jout({ ok: false, error: "Missing project." }, e);
+  var sheet = sh("Project_State");
+  var sc = projectStateCols(sheet);
+  var row = findProjectStateRow(sheet, sc, slug);
+  if (!row) return jout({ ok: false, error: "Project not found." }, e);
+  if (String(getC(sheet, row, sc.invitation)) === "Accepted") {
+    return jout({ ok: false, error: "Invitation already accepted." }, e);
+  }
+  setC(sheet, row, sc.inviteRequested, today());
+  return jout({ ok: true, message: "Invitation requested. A fresh one will be sent within a day." }, e);
+}
