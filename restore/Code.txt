@@ -21,6 +21,9 @@
 var SHEET_ID = "1FdIx-h0dhpptp140-8zaRSJ8lnZpvVGGf5ccvOrQJk8";
 var BASE_RESUME_URL = "https://docs.google.com/document/d/13CghJLJwFdUWlGoiEEpBWUD9urkKrGjagXMTEPQGxU8/edit?pli=1&tab=t.0";
 
+/* JSONP callback for this request, stashed by doGet so jout() can wrap. */
+var CB_ = "";
+
 /* Fixed Raw_Scrapes columns (0-based). Resolved by header name at
  * runtime so the pipe survives column moves. */
 var FIXED_COLS = {
@@ -51,6 +54,8 @@ function doGet(e) {
     return errHtml("Invalid Request", "Missing action parameter.");
   }
   var action = String(e.parameter.action);
+  var rawCb = (e.parameter.callback || "").toString().trim();
+  CB_ = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rawCb) ? rawCb : "";
   try {
     if (action === "feed")          return actFeed(e);
     if (action === "pursue")        return actPursue(e);
@@ -69,6 +74,14 @@ function doGet(e) {
     if (action === "logConnection") return actLogConnection(e);
     if (action === "bannerVelocity")return actBannerVelocity(e);
     if (action === "logFeedback")   return actLogFeedback(e);
+    if (action === "funnel")        return actFunnel(e);
+    if (action === "outreachData")  return actOutreachData(e);
+    if (action === "followups")     return actFollowups(e);
+    if (action === "outreachList")  return actFollowups(e);
+    if (action === "peopleLog")     return actPeopleLog(e);
+    if (action === "watchData")     return actWatchData(e);
+    if (action === "outreachLog")   return actOutreachLog(e);
+    if (action === "outreachClose") return actOutreachClose(e);
     if (action === "projects")      return actProjects(e);
     if (action === "projectStep")   return actProjectStep(e);
     if (action === "projectInvite") return actProjectInvite(e);
@@ -81,7 +94,12 @@ function doGet(e) {
 /* ============================ responses ============================ */
 
 function jout(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj))
+  var body = JSON.stringify(obj);
+  if (CB_) {
+    return ContentService.createTextOutput(CB_ + "(" + body + ");")
+      .setMimeType(ContentService.MimeType.JAVASCRIPT);
+  }
+  return ContentService.createTextOutput(body)
     .setMimeType(ContentService.MimeType.JSON);
 }
 
@@ -878,4 +896,288 @@ function actProjectInvite(e) {
   }
   setC(sheet, row, sc.inviteRequested, today());
   return jout({ ok: true, message: "Invitation requested. A fresh one will be sent within a day." }, e);
+}
+/* =====================================================================
+   RESTORED ACTIONS — 2026-12-04 rebuild.
+   The board calls these actions, but their original implementations
+   lived only in the deleted Apps Script project and were never saved
+   to the source folder. Rebuilt from the board's payload contracts
+   and the tracker's tabs (Followups, Outreach, Contact Log,
+   Companies, Snapshots, Contacts, Connections, Raw_Scrapes).
+   ===================================================================== */
+
+/** Read a whole tab as header-keyed objects. Each object also carries
+ *  _row (1-based sheet row). Returns [] when the tab has no data. */
+function tabObjects(name) {
+  var sheet = sh(name);
+  var last = sheet.getLastRow();
+  var cols = sheet.getLastColumn();
+  if (last < 2 || cols < 1) return [];
+  var vals = sheet.getRange(1, 1, last, cols).getValues();
+  var headers = [];
+  for (var c = 0; c < cols; c++) headers.push(String(vals[0][c] || "").trim());
+  var rows = [];
+  for (var i = 1; i < vals.length; i++) {
+    var o = { _row: i + 1 };
+    for (var k = 0; k < cols; k++) {
+      if (headers[k]) o[headers[k]] = vals[i][k];
+    }
+    rows.push(o);
+  }
+  return rows;
+}
+
+/** Any date-ish cell value as yyyy-MM-dd ("" when empty/unparseable). */
+function isoDate(v) {
+  if (v == null || v === "") return "";
+  if (Object.prototype.toString.call(v) === "[object Date]") {
+    return Utilities.formatDate(v, Session.getScriptTimeZone(), "yyyy-MM-dd");
+  }
+  var s = String(v).trim();
+  var m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) {
+    var mm = ("0" + m[1]).slice(-2), dd = ("0" + m[2]).slice(-2);
+    return m[3] + "-" + mm + "-" + dd;
+  }
+  var iso = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return iso ? iso[1] : s;
+}
+
+function daysBetweenIso(a, b) {
+  var pa = String(a || "").split("-"), pb = String(b || "").split("-");
+  if (pa.length !== 3 || pb.length !== 3) return 0;
+  var da = Date.UTC(+pa[0], +pa[1] - 1, +pa[2]);
+  var db = Date.UTC(+pb[0], +pb[1] - 1, +pb[2]);
+  return Math.round((db - da) / 86400000);
+}
+
+/** ?action=funnel — pipeline counts for the board's Funnel view. */
+function actFunnel(e) {
+  var snaps = tabObjects("Snapshots");
+  var considered = 0, tracked = 0, asOf = "";
+  for (var i = snaps.length - 1; i >= 0; i--) {
+    if (snaps[i]["Date"]) {
+      considered = Number(snaps[i]["CompaniesConsidered"]) || 0;
+      tracked = Number(snaps[i]["CompaniesTracked"]) || 0;
+      asOf = isoDate(snaps[i]["Date"]);
+      break;
+    }
+  }
+  var jobs = tabObjects("Raw_Scrapes");
+  var marked = 0, applied = 0, interview = 0, awaiting = 0, rejected = 0;
+  for (var j = 0; j < jobs.length; j++) {
+    var verdict = String(jobs[j]["Phase 1 Verdict"] || "");
+    if (/pursue/i.test(verdict) && !/not pursue|don.t pursue|disqual/i.test(verdict)) marked++;
+    var stage = String(jobs[j]["Pipeline Stage"] || "").trim();
+    if (stage === "Applied") { applied++; awaiting++; }
+    else if (stage === "Interviewing") { applied++; interview++; }
+    else if (/^Offer/.test(stage)) { applied++; interview++; }
+    else if (stage === "Rejected") { rejected++; }
+  }
+  return jout({
+    ok: true, asOf: asOf,
+    considered: considered, tracked: tracked,
+    scraped: jobs.length, marked: marked,
+    pursued: applied + rejected, applied: applied,
+    interview: interview, awaiting: awaiting, rejected: rejected
+  });
+}
+
+/** ?action=followups (alias outreachList) — Followups tab threads. */
+function actFollowups(e) {
+  var rows = tabObjects("Followups");
+  var out = [];
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    out.push({
+      reqId: String(r["Req ID"] || ""), company: String(r["Company"] || ""),
+      role: String(r["Role"] || ""), appliedDate: isoDate(r["Applied Date"]),
+      lastAction: String(r["Last Action"] || ""),
+      lastActionDate: isoDate(r["Last Action Date"]),
+      nextAction: String(r["Next Action"] || ""),
+      dueDate: isoDate(r["Due Date"]), status: String(r["Status"] || ""),
+      outcomeNotes: String(r["Outcome Notes"] || "")
+    });
+  }
+  return jout({ ok: true, followups: out });
+}
+
+/** ?action=peopleLog — Contact Log tab entries. */
+function actPeopleLog(e) {
+  var rows = tabObjects("Contact Log");
+  var out = [];
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    out.push({
+      date: isoDate(r["Date"]), name: String(r["Lead Name"] || ""),
+      direction: String(r["Direction"] || ""),
+      channel: String(r["Channel"] || ""),
+      message: String(r["Message Payload"] || "")
+    });
+  }
+  return jout({ ok: true, entries: out });
+}
+
+/** ?action=watchData — Companies tab watch cards, enriched with
+ *  connection/application counts and recent roles from Raw_Scrapes. */
+function actWatchData(e) {
+  var companies = tabObjects("Companies");
+  var conns = tabObjects("Connections");
+  var jobs = tabObjects("Raw_Scrapes");
+  var followups = tabObjects("Followups");
+  var outreach = tabObjects("Outreach");
+  var out = [];
+  for (var i = 0; i < companies.length; i++) {
+    var r = companies[i];
+    var name = String(r["Company Name"] || "").trim();
+    if (!name) continue;
+    var key = name.toLowerCase();
+    var connCount = 0;
+    for (var a = 0; a < conns.length; a++) {
+      if (String(conns[a]["Company"] || "").trim().toLowerCase() === key) connCount++;
+    }
+    var appCount = 0, roles = [];
+    for (var b = 0; b < jobs.length; b++) {
+      if (String(jobs[b]["Company"] || "").trim().toLowerCase() !== key) continue;
+      var st = String(jobs[b]["Pipeline Stage"] || "").trim();
+      if (st === "Applied" || st === "Interviewing" || /^Offer/.test(st)) appCount++;
+      roles.push({
+        role: String(jobs[b]["Role Title"] || ""),
+        reqId: String(jobs[b]["Job Req ID"] || ""),
+        date: isoDate(jobs[b]["Date Scraped"]),
+        url: String(jobs[b]["JD Link"] || ""),
+        fit: jobs[b]["Job Fit"], stretch: jobs[b]["Stretch"], dna: jobs[b]["DNA"],
+        status: st
+      });
+    }
+    roles.sort(function (x, y) { return x.date < y.date ? 1 : (x.date > y.date ? -1 : 0); });
+    roles = roles.slice(0, 5);
+    var lastTouch = "";
+    for (var f = 0; f < followups.length; f++) {
+      if (String(followups[f]["Company"] || "").trim().toLowerCase() === key) {
+        var d1 = isoDate(followups[f]["Last Action Date"]);
+        if (d1 && d1 > lastTouch) lastTouch = d1;
+      }
+    }
+    for (var g = 0; g < outreach.length; g++) {
+      if (String(outreach[g]["Company"] || "").trim().toLowerCase() === key) {
+        var d2 = isoDate(outreach[g]["Date"]);
+        if (d2 && d2 > lastTouch) lastTouch = d2;
+      }
+    }
+    out.push({
+      company: name,
+      sector: String(r["Primary Sector"] || ""),
+      location: String(r["Triangle Location"] || ""),
+      actionStatus: String(r["Action Status"] || ""),
+      atsStatus: String(r["ATS Status"] || ""),
+      lastChecked: isoDate(r["Date Last Checked"]),
+      findings: String(r["Recent Findings"] || ""),
+      cadence: String(r["Check Cadence"] || ""),
+      nextCheck: isoDate(r["Next Check Date"]),
+      careerUrl: String(r["Career URL Template"] || ""),
+      connectionCount: connCount, appliedCount: appCount,
+      lastTouch: lastTouch,
+      daysSinceTouch: lastTouch ? daysBetweenIso(lastTouch, today()) : "",
+      recentRoles: roles
+    });
+  }
+  return jout({ ok: true, companies: out });
+}
+
+/** ?action=outreachData — cold-outreach contacts from the Contacts tab,
+ *  plus connection requests sent in the last 7 days of the Outreach log. */
+function actOutreachData(e) {
+  var rows = tabObjects("Contacts");
+  var contacts = [];
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    if (!String(r["Lead Name"] || "").trim()) continue;
+    contacts.push({
+      row: r._row, name: String(r["Lead Name"] || ""),
+      company: String(r["Target Company"] || ""),
+      url: String(r["LinkedIn URL"] || ""), title: String(r["Title"] || ""),
+      hook: String(r["The Hook"] || ""), state: String(r["Current Status"] || ""),
+      stateDate: isoDate(r["Last Contact Date"]),
+      nextDue: isoDate(r["Next Action Due"]),
+      segment: String(r["Segment"] || ""), nextAction: String(r["Next Action"] || ""),
+      addedWeek: String(r["Added Week"] || "")
+    });
+  }
+  var log = tabObjects("Outreach");
+  var maxDate = "";
+  for (var j = 0; j < log.length; j++) {
+    var d = isoDate(log[j]["Date"]);
+    if (d && d > maxDate) maxDate = d;
+  }
+  var weekly = 0;
+  if (maxDate) {
+    for (var k = 0; k < log.length; k++) {
+      var dd = isoDate(log[k]["Date"]);
+      if (dd && /connection request/i.test(String(log[k]["Summary"] || "")) &&
+          daysBetweenIso(dd, maxDate) >= 0 && daysBetweenIso(dd, maxDate) < 7) {
+        weekly++;
+      }
+    }
+  }
+  return jout({ ok: true, contacts: contacts, weeklyRequests: weekly });
+}
+
+/** Find a Followups row number by Req ID (0 when absent). */
+function followupRowByReq(reqId) {
+  var sheet = sh("Followups");
+  var ci = colIdx(sheet, "Req ID");
+  if (ci === -1) return 0;
+  var last = sheet.getLastRow();
+  if (last < 2) return 0;
+  var vals = sheet.getRange(2, ci + 1, last - 1, 1).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    if (String(vals[i][0]).trim() === String(reqId).trim()) return i + 2;
+  }
+  return 0;
+}
+
+/** ?action=outreachLog — record a follow-up touch on a Followups thread. */
+function actOutreachLog(e) {
+  var reqId = param(e, ["reqId", "req_id"]);
+  if (!reqId) return jout({ ok: false, error: "Missing reqId." });
+  var sheet = sh("Followups");
+  var row = followupRowByReq(reqId);
+  if (!row) return jout({ ok: false, error: "Followup thread not found." });
+  var note = param(e, ["note", "notes"]);
+  var label = param(e, ["actionLabel", "action"]) || "Follow up";
+  setC(sheet, row, colIdx(sheet, "Last Action"), label);
+  setC(sheet, row, colIdx(sheet, "Last Action Date"), today());
+  var na = param(e, ["nextAction"]);
+  if (na) setC(sheet, row, colIdx(sheet, "Next Action"), na);
+  var nd = param(e, ["nextDue", "dueDate"]);
+  if (nd) setC(sheet, row, colIdx(sheet, "Due Date"), nd);
+  var st = param(e, ["status"]);
+  if (st) setC(sheet, row, colIdx(sheet, "Status"), st);
+  if (note) {
+    var ci = colIdx(sheet, "Outcome Notes");
+    var prev = String(getC(sheet, row, ci) || "");
+    setC(sheet, row, ci, prev ? prev + "\n" + note : note);
+  }
+  return jout({ ok: true, message: "Follow-up logged." });
+}
+
+/** ?action=outreachClose — close a Followups thread with an outcome. */
+function actOutreachClose(e) {
+  var reqId = param(e, ["reqId", "req_id"]);
+  if (!reqId) return jout({ ok: false, error: "Missing reqId." });
+  var sheet = sh("Followups");
+  var row = followupRowByReq(reqId);
+  if (!row) return jout({ ok: false, error: "Followup thread not found." });
+  var outcome = param(e, ["outcome"]) || "Closed";
+  setC(sheet, row, colIdx(sheet, "Status"), "Closed");
+  setC(sheet, row, colIdx(sheet, "Last Action"), "Closed: " + outcome);
+  setC(sheet, row, colIdx(sheet, "Last Action Date"), today());
+  var notes = param(e, ["notes", "note"]);
+  if (notes) {
+    var ci = colIdx(sheet, "Outcome Notes");
+    var prev = String(getC(sheet, row, ci) || "");
+    setC(sheet, row, ci, prev ? prev + "\n" + notes : notes);
+  }
+  return jout({ ok: true, message: "Thread closed." });
 }
